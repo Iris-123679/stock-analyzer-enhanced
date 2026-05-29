@@ -506,7 +506,13 @@ def get_technical_analysis(stock_code: str) -> dict:
         result["signal_reasons"] = reasons
         result["risk_factors"] = risks
 
-        if score >= 75:
+        # 数据不足时评分无意义
+        if result["price"] is None:
+            result["signal_score"] = None
+            result["buy_signal"] = "数据不足"
+            result["signal_reasons"] = []
+            result["risk_factors"] = ["技术数据获取失败，无法评分"]
+        elif score >= 75:
             result["buy_signal"] = "强烈买入"
         elif score >= 60:
             result["buy_signal"] = "买入"
@@ -1005,13 +1011,13 @@ def generate_stock_report(stock_code: str) -> tuple:
 ### 🔥 买入信号评分（v4新增）
 | 维度 | 分值 | 说明 |
 |------|------|------|
-| 综合评分 | **{technical.get('signal_score', 'N/A')}/100** | {technical.get('buy_signal', 'N/A')} |
+| 综合评分 | **{technical.get('signal_score') or 'N/A'}/100** | {technical.get('buy_signal') or 'N/A'} |
 | 乖离率(MA5) | {technical.get('bias_ma5', 'N/A')}% | <3%回踩买点，>5%不追高 |
-| 量能状态 | {technical.get('volume_status', 'N/A')} | 缩量回调最佳 |
-| 量比(vs5日) | {technical.get('volume_ratio_5d', 'N/A')} | >1.5放量，<0.7缩量 |
+| 量能状态 | {technical.get('volume_status') or 'N/A'} | 缩量回调最佳 |
+| 量比(vs5日) | {technical.get('volume_ratio_5d') or 'N/A'} | >1.5放量，<0.7缩量 |
 
-**看多理由**: {'; '.join(technical.get('signal_reasons', [])) or '无'}
-**风险提示**: {'; '.join(technical.get('risk_factors', [])) or '无'}
+**看多理由**: {'; '.join(technical.get('signal_reasons') or []) or '无'}
+**风险提示**: {'; '.join(technical.get('risk_factors') or []) or '无'}
 
 ---
 
