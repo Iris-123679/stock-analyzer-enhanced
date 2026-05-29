@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-股票深度分析增强脚本 v3
-功能：财务指标、技术分析、资金异动、基本面透视、DCF估值
+股票深度分析增强脚本 v4
+功能：财务指标、技术分析(含评分系统)、资金异动、基本面透视、DCF估值
 数据源：AKShare（百度估值 + 东方财富 + 新浪）
 支持：A股 + 港股
-优化：减少EM接口调用频率，优先用非EM接口
+v4新增：买入信号评分系统（参考 daily_stock_analysis 项目）
 """
 
 import json
@@ -16,7 +16,7 @@ import urllib.request
 import urllib.parse
 import urllib.error
 from datetime import datetime, timedelta
-from typing import Optional
+from typing import Optional, List, Tuple
 
 import akshare as ak
 import numpy as np
@@ -284,6 +284,10 @@ def get_technical_analysis(stock_code: str) -> dict:
         "boll_upper": None, "boll_mid": None, "boll_lower": None, "boll_position": "",
         "trend": "N/A",
         "support": None, "resistance": None,
+        # v4: 评分系统
+        "bias_ma5": None, "bias_ma10": None, "bias_ma20": None,
+        "volume_ratio_5d": None, "volume_status": "",
+        "signal_score": None, "buy_signal": "", "signal_reasons": [], "risk_factors": [],
     }
 
     try:
@@ -364,6 +368,156 @@ def get_technical_analysis(stock_code: str) -> dict:
 
         result["support"] = result["boll_lower"]
         result["resistance"] = result["boll_upper"]
+
+        # ===== v4: 买入信号评分系统 =====
+        # 参考 daily_stock_analysis 项目的 _generate_signal 逻辑
+        # 评分维度: 趋势(30) + 乖离率(20) + 量能(15) + 支撑(10) + MACD(15) + RSI(10) = 100
+        score = 0
+        reasons = []
+        risks = []
+
+        # --- 趋势评分(30分) ---
+        ma5, ma10, ma20 = result["ma5"], result["ma10"], result["ma20"]
+        if ma5 and ma10 and ma20:
+            if ma5 > ma10 > ma20:
+                trend_score = 26
+                reasons.append(f"✅ 多头排列 MA5>MA10>MA20")
+            elif ma5 > ma10:
+                trend_score = 18
+                reasons.append("⚡ 弱势多头，MA5>MA10")
+            elif ma5 < ma10 < ma20:
+                trend_score = 4
+                risks.append("⚠️ 空头排列 MA5<MA10<MA20")
+            elif ma5 < ma10:
+                trend_score = 8
+                risks.append("⚠️ 弱势空头")
+            else:
+                trend_score = 12
+                reasons.append("均线缠绕，趋势不明")
+        else:
+            trend_score = 12
+        score += trend_score
+
+        # --- 乖离率评分(20分) ---
+        if result["price"] and ma5 and ma5 > 0:
+            bias_ma5 = (result["price"] - ma5) / ma5 * 100
+            result["bias_ma5"] = round(bias_ma5, 2)
+            if bias_ma5 < -3:
+                score += 8
+                risks.append(f"⚠️ 乖离率过大({bias_ma5:.1f}%)，可能破位")
+            elif bias_ma5 < 0:
+                score += 20
+                reasons.append(f"✅ 价格略低于MA5({bias_ma5:.1f}%)，回踩买点")
+            elif bias_ma5 < 2:
+                score += 18
+                reasons.append(f"✅ 价格贴近MA5({bias_ma5:.1f}%)，介入好时机")
+            elif bias_ma5 < 5:
+                score += 14
+                reasons.append(f"⚡ 价格略高于MA5({bias_ma5:.1f}%)，可小仓介入")
+            else:
+                score += 4
+                risks.append(f"❌ 乖离率过高({bias_ma5:.1f}%)，严禁追高！")
+
+        if result["price"] and ma10 and ma10 > 0:
+            result["bias_ma10"] = round((result["price"] - ma10) / ma10 * 100, 2)
+        if result["price"] and ma20 and ma20 > 0:
+            result["bias_ma20"] = round((result["price"] - ma20) / ma20 * 100, 2)
+
+        # --- 量能评分(15分) ---
+        if len(df) >= 6:
+            vol_col = "成交量" if "成交量" in df.columns else "volume"
+            vol_5d_avg = df[vol_col].iloc[-6:-1].mean()
+            latest_vol = df[vol_col].iloc[-1]
+            if vol_5d_avg > 0:
+                vol_ratio = latest_vol / vol_5d_avg
+                result["volume_ratio_5d"] = round(vol_ratio, 2)
+
+                change = result["change_pct"] or 0
+                if vol_ratio >= 1.5 and change > 0:
+                    score += 12
+                    result["volume_status"] = "放量上涨"
+                    reasons.append("✅ 放量上涨，多头力量强劲")
+                elif vol_ratio >= 1.5 and change <= 0:
+                    score += 0
+                    result["volume_status"] = "放量下跌"
+                    risks.append("⚠️ 放量下跌，注意风险")
+                elif vol_ratio <= 0.7 and change <= 0:
+                    score += 15
+                    result["volume_status"] = "缩量回调"
+                    reasons.append("✅ 缩量回调，主力洗盘")
+                elif vol_ratio <= 0.7 and change > 0:
+                    score += 6
+                    result["volume_status"] = "缩量上涨"
+                else:
+                    score += 10
+                    result["volume_status"] = "量能正常"
+
+        # --- 支撑评分(10分) ---
+        if result["price"] and ma5 and ma5 > 0:
+            ma5_dist = abs(result["price"] - ma5) / ma5
+            if ma5_dist <= 0.02 and result["price"] >= ma5:
+                score += 5
+                reasons.append("✅ MA5支撑有效")
+        if result["price"] and ma10 and ma10 > 0:
+            ma10_dist = abs(result["price"] - ma10) / ma10
+            if ma10_dist <= 0.02 and result["price"] >= ma10:
+                score += 5
+                reasons.append("✅ MA10支撑有效")
+
+        # --- MACD评分(15分) ---
+        macd_sig = result["macd_signal"]
+        if "金叉" in macd_sig and "看多" in macd_sig:
+            score += 12
+            reasons.append(f"✅ MACD金叉")
+        elif "金叉" in macd_sig:
+            score += 12
+            reasons.append(f"✅ MACD金叉")
+        elif "多头" in macd_sig:
+            score += 8
+            reasons.append("✓ MACD多头运行")
+        elif "死叉" in macd_sig:
+            score += 0
+            risks.append("⚠️ MACD死叉")
+        elif "空头" in macd_sig:
+            score += 2
+            risks.append("⚠️ MACD空头运行")
+        else:
+            score += 5
+
+        # --- RSI评分(10分) ---
+        rsi_val = result["rsi_14"]
+        if rsi_val is not None:
+            if rsi_val < 30:
+                score += 10
+                reasons.append(f"⭐ RSI超卖({rsi_val:.1f})，反弹机会大")
+            elif rsi_val < 40:
+                score += 3
+            elif rsi_val <= 60:
+                score += 5
+            elif rsi_val <= 70:
+                score += 8
+                reasons.append(f"✅ RSI强势({rsi_val:.1f})")
+            else:
+                score += 0
+                risks.append(f"⚠️ RSI超买({rsi_val:.1f})，回调风险")
+
+        # --- 综合判断 ---
+        result["signal_score"] = score
+        result["signal_reasons"] = reasons
+        result["risk_factors"] = risks
+
+        if score >= 75:
+            result["buy_signal"] = "强烈买入"
+        elif score >= 60:
+            result["buy_signal"] = "买入"
+        elif score >= 45:
+            result["buy_signal"] = "持有/观望"
+        elif score >= 30:
+            result["buy_signal"] = "观望"
+        elif score >= 15:
+            result["buy_signal"] = "卖出"
+        else:
+            result["buy_signal"] = "强烈卖出"
 
     except Exception as e:
         print(f"  [WARN] 技术分析失败: {e}")
@@ -707,6 +861,20 @@ def build_push_summary(stock_code: str, financial: dict, technical: dict,
       </div>
 
       <div style="background: #f8f9fa; border-radius: 10px; padding: 14px; margin-bottom: 10px;">
+        <h3 style="margin:0 0 8px 0; font-size: 15px; color: #333;">🔥 信号评分</h3>
+        <div style="text-align:center; margin-bottom:8px;">
+          <span style="font-size:28px; font-weight:bold; color:{'#4CAF50' if (technical.get('signal_score') or 0) >= 60 else '#FF9800' if (technical.get('signal_score') or 0) >= 45 else '#F44336'};">{v(technical.get('signal_score'))}</span>
+          <span style="font-size:14px; color:#666;">/100</span>
+        </div>
+        <div style="padding:6px 10px; background:{'#4CAF50' if '买入' in (technical.get('buy_signal') or '') else '#FF9800' if '持有' in (technical.get('buy_signal') or '') or '观望' in (technical.get('buy_signal') or '') else '#F44336'}; color:white; border-radius:6px; text-align:center; font-weight:bold; font-size:14px;">
+          {technical.get('buy_signal') or 'N/A'}
+        </div>
+        <div style="font-size:11px; color:#666; margin-top:6px;">
+          {'; '.join((technical.get('signal_reasons') or [])[:3]) or ''}
+        </div>
+      </div>
+
+      <div style="background: #f8f9fa; border-radius: 10px; padding: 14px; margin-bottom: 10px;">
         <h3 style="margin:0 0 8px 0; font-size: 15px; color: #333;">💸 资金异动</h3>
         <div style="padding:6px 10px; background:{fund_color}; color:white; border-radius:6px; text-align:center; font-weight:bold; font-size:13px;">
           {fund_sig or 'N/A'}
@@ -737,7 +905,7 @@ def build_push_summary(stock_code: str, financial: dict, technical: dict,
 
     html += """
       <p style="text-align:center; font-size:11px; color:#999; margin-top:8px;">
-        ⚠️ 仅供参考，不构成投资建议 | AI股票分析增强系统 v3
+        ⚠️ 仅供参考，不构成投资建议 | AI股票分析增强系统 v4
       </p>
     </div>"""
 
@@ -834,6 +1002,17 @@ def generate_stock_report(stock_code: str) -> tuple:
 | 支撑位 | {technical['support'] or 'N/A'} |
 | 阻力位 | {technical['resistance'] or 'N/A'} |
 
+### 🔥 买入信号评分（v4新增）
+| 维度 | 分值 | 说明 |
+|------|------|------|
+| 综合评分 | **{technical.get('signal_score', 'N/A')}/100** | {technical.get('buy_signal', 'N/A')} |
+| 乖离率(MA5) | {technical.get('bias_ma5', 'N/A')}% | <3%回踩买点，>5%不追高 |
+| 量能状态 | {technical.get('volume_status', 'N/A')} | 缩量回调最佳 |
+| 量比(vs5日) | {technical.get('volume_ratio_5d', 'N/A')} | >1.5放量，<0.7缩量 |
+
+**看多理由**: {'; '.join(technical.get('signal_reasons', [])) or '无'}
+**风险提示**: {'; '.join(technical.get('risk_factors', [])) or '无'}
+
 ---
 
 ## 3. 资金异动
@@ -915,7 +1094,7 @@ def generate_stock_report(stock_code: str) -> tuple:
 
 ---
 
-*报告由 AI 股票分析增强系统 v3 自动生成*
+*报告由 AI 股票分析增强系统 v4 自动生成*
 """
 
     return report, {
